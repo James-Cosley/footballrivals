@@ -1,39 +1,26 @@
 import json
 import os
 import re
-import urllib.parse
 import urllib.request
 from datetime import datetime
-from typing import Any
 
 POSITIONS = ["QB", "RB", "WR", "TE", "OL", "DL", "LB", "DB", "K/P", "ATH"]
 
-COMBINE_TO_DB_COL = {
-    "40-Yard Dash": "pr_40",
-    "5-10-5 Shuttle": "pr_shuttle",
-    "Vertical Jump": "pr_vert",
-    "Broad Jump": "pr_broad",
-    "Bench Press (225)": "pr_bench",
-    "Squat Max": "pr_squat",
-    "Season Yards": "stat_yards",
-    "Season TDs": "stat_tds",
-    "Season Tackles": "stat_tackles",
-    "Season Sacks": "stat_sacks",
+POSITION_PRIMARY_STAT = {
+    "QB": "Passing Yards",
+    "RB": "Rushing Yards",
+    "WR": "Receiving Yards",
+    "TE": "Receiving Yards",
+    "OL": "Pancake Blocks",
+    "DL": "Sacks",
+    "LB": "Total Tackles",
+    "DB": "Interceptions",
+    "K/P": "Field Goals / Punt Avg",
+    "ATH": "Total Touchdowns",
 }
 
 
-def _parse_num(val_str: str) -> float | None:
-    if not val_str:
-        return None
-    cleaned = re.sub(r"[^0-9.]", "", str(val_str))
-    try:
-        v = float(cleaned)
-        return v if v > 0 else None
-    except ValueError:
-        return None
-
-
-def _call_gemini_grounded_raw(prompt: str) -> Any:
+def _call_gemini_grounded_json(prompt: str, temperature: float = 0.2):
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return None
@@ -41,7 +28,7 @@ def _call_gemini_grounded_raw(prompt: str) -> Any:
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "tools": [{"google_search": {}}],
-        "generationConfig": {"temperature": 0.0},
+        "generationConfig": {"temperature": temperature},
     }
     try:
         req = urllib.request.Request(
@@ -50,169 +37,108 @@ def _call_gemini_grounded_raw(prompt: str) -> Any:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=22) as resp:
+        with urllib.request.urlopen(req, timeout=25) as resp:
             raw = json.loads(resp.read().decode("utf-8"))
         text_out = raw["candidates"][0]["content"]["parts"][0]["text"].strip()
-        text_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", text_out).strip()
+        text_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", text_out, flags=re.DOTALL).strip()
         return json.loads(text_out)
     except Exception:
         return None
 
 
-def fetch_football_player_stats(player_name: str, school: str = "", position: str = "") -> dict[str, Any]:
-    """Searches MaxPreps and combine sources for a football player's verified season stats & measurables."""
-    name_clean = (player_name or "").strip()
-    if not name_clean:
-        return {}
+def search_maxpreps_local_rivals(
+    user_city: str,
+    position: str,
+    target_stat_val: float,
+    stat_label: str = "",
+    exclude_usernames: list[str] | None = None,
+    limit: int = 8,
+) -> list[dict]:
+    """
+    Searches site:maxpreps.com for real high school football players near `user_city`
+    playing `position` with comparable season stats to `target_stat_val`.
+    """
+    stat_name = stat_label.strip() or POSITION_PRIMARY_STAT.get(position, "Total Yards")
+    city_label = user_city.strip() or "San Diego Section, CA"
+    exclude_list = [x.strip() for x in (exclude_usernames or []) if x and x.strip()]
+    exclude_clause = f"Exclude these already-shown players: {', '.join(exclude_list)}." if exclude_list else ""
 
-    school_hint = f' at "{school.strip()}"' if school.strip() else ""
-    pos_hint = f" ({position})" if position else ""
-    prompt = f"""Search MaxPreps and football recruiting databases for high school football player "{name_clean}"{pos_hint}{school_hint}.
+    prompt = f"""Search site:maxpreps.com for {limit} REAL high school varsity football players near {city_label} at position {position} whose {stat_name} is close to {target_stat_val}.
 
-STRICT RULES:
-1. ONLY include verified numbers found in MaxPreps or official combine results for "{name_clean}".
-2. Leave unverified fields as "". Never invent stats.
-
-Respond ONLY with valid JSON (no markdown fences):
-{{
-  "found": true,
-  "school": "Official High School Name",
-  "position": "QB",
-  "profile_url": "https://www.maxpreps.com/...",
-  "metrics": {{
-    "40-Yard Dash": "",
-    "5-10-5 Shuttle": "",
-    "Vertical Jump": "",
-    "Broad Jump": "",
-    "Bench Press (225)": "",
-    "Squat Max": "",
-    "Season Yards": "",
-    "Season TDs": "",
-    "Season Tackles": "",
-    "Season Sacks": ""
-  }}
-}}"""
-
-    data = _call_gemini_grounded_raw(prompt)
-    if not isinstance(data, dict):
-        return {}
-
-    raw_metrics = data.get("metrics") or {}
-    clean_metrics = {
-        k: str(raw_metrics.get(k, "")).strip()
-        for k in COMBINE_TO_DB_COL.keys()
-        if str(raw_metrics.get(k, "")).strip()
-    }
-    return {
-        "found": bool(clean_metrics),
-        "school": str(data.get("school", "")).strip(),
-        "position": str(data.get("position", "")).strip(),
-        "profile_url": str(data.get("profile_url", "")).strip(),
-        "metrics": clean_metrics,
-    }
-
-
-def auto_sync_player_stats(conn, cur, username: str, school_hint: str = "", force: bool = False, respect_manual_lock: bool = True) -> dict[str, str]:
-    """Refreshes a player's MaxPreps/combine metrics every 24h unless manually locked."""
-    u_clean = (username or "").strip()
-    if not u_clean:
-        return {}
-
-    cur.execute(
-        "SELECT team, position, COALESCE(last_sync, ''), COALESCE(stats_locked, 0) FROM players WHERE username = ?",
-        (u_clean,),
-    )
-    row = cur.fetchone()
-    if not row:
-        return {}
-
-    db_team, db_pos, last_sync, stats_locked = row
-    if respect_manual_lock and int(stats_locked or 0) == 1 and not force:
-        return {}
-
-    if not force and last_sync:
-        try:
-            if (datetime.utcnow() - datetime.fromisoformat(last_sync)).total_seconds() < 86400:
-                return {}
-        except Exception:
-            pass
-
-    fetched = fetch_football_player_stats(u_clean, school=school_hint or db_team or "", position=db_pos or "")
-    now_iso = datetime.utcnow().isoformat(timespec="seconds")
-
-    if not fetched.get("found"):
-        cur.execute("UPDATE players SET last_sync = ? WHERE username = ?", (now_iso, u_clean))
-        conn.commit()
-        return {}
-
-    metrics = fetched["metrics"]
-    set_clauses = ["last_sync = ?"]
-    params: list[Any] = [now_iso]
-
-    if fetched.get("school") and not db_team:
-        set_clauses.append("team = ?")
-        params.append(fetched["school"])
-
-    for k, val in metrics.items():
-        col = COMBINE_TO_DB_COL.get(k)
-        if col and val:
-            set_clauses.append(f"{col} = ?")
-            params.append(val)
-
-    params.append(u_clean)
-    cur.execute(f"UPDATE players SET {', '.join(set_clauses)} WHERE username = ?", tuple(params))
-    conn.commit()
-    return metrics
-
-
-def search_football_rivals(city: str, position: str, metric_name: str, user_val_str: str) -> list[dict[str, Any]]:
-    """Finds real high school football rivals at the same position with similar combine or MaxPreps stats."""
-    target_num = _parse_num(user_val_str)
-    area = city.strip() or "California / USA"
-    prompt = f"""Search MaxPreps 2025 and 2026 high school football stat leaders near {area} for varsity {position} players whose {metric_name} is close to {user_val_str}.
-
-STRICT RULES:
-1. ONLY return real players whose exact stats appear in MaxPreps search results.
-2. Never fabricate player names, schools, or stats.
-
-Respond ONLY with valid JSON array (no markdown fences) of up to 5 players:
+Rules:
+1. Every athlete MUST be a real high school football player found on maxpreps.com near {city_label}.
+2. Match players whose {stat_name} is within ~20% above or below {target_stat_val}.
+3. {exclude_clause}
+4. Return ONLY a valid JSON array (no markdown) with this schema:
 [
   {{
-    "username": "First Last",
+    "username": "Player Full Name",
     "school": "High School Name",
     "position": "{position}",
-    "metric": "{metric_name}",
-    "value": "Exact stat or time",
-    "profile_url": "https://www.maxpreps.com/..."
+    "stat_label": "{stat_name}",
+    "stat_value": 1450,
+    "all_stats": {{"Passing Yards": 1450, "Passing TDs": 16, "Rushing Yards": 210}},
+    "profile_url": "https://www.maxpreps.com/...",
+    "reason": "1-sentence scouting comparison citing school, league, and MaxPreps season stats"
   }}
 ]"""
 
-    data = _call_gemini_grounded_raw(prompt)
-    raw_hits = data if isinstance(data, list) else []
-    results = []
-    seen = set()
+    raw_list = _call_gemini_grounded_json(prompt, temperature=0.25 if exclude_list else 0.15)
+    if not isinstance(raw_list, list):
+        return []
 
-    for item in raw_hits:
-        name = str(item.get("username", "")).strip()
-        school = str(item.get("school", "")).strip() or area
-        val = str(item.get("value", "")).strip()
-        prof_url = str(item.get("profile_url", "")).strip()
-        if not name or not val or name.lower() in seen:
+    seen = {x.lower() for x in exclude_list}
+    results = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("username") or "").strip()
+        if not name or name.lower() in seen:
             continue
         seen.add(name.lower())
-        cand_num = _parse_num(val)
-        diff = abs(cand_num - target_num) if (cand_num is not None and target_num is not None) else 0.0
-        if not prof_url.startswith("https://www.maxpreps.com/"):
-            prof_url = f"https://www.maxpreps.com/search/default.aspx?type=athlete&search={urllib.parse.quote(name + ' ' + school)}"
+        val = float(item.get("stat_value") or 0)
         results.append({
             "username": name,
-            "school": school,
+            "school": str(item.get("school") or "Local High School").strip(),
             "position": position,
-            "metric": metric_name,
-            "value": val,
-            "diff": round(diff, 2),
-            "profile_url": prof_url,
+            "stat_label": stat_name,
+            "stat_value": val,
+            "diff": round(val - float(target_stat_val), 1),
+            "all_stats": item.get("all_stats") if isinstance(item.get("all_stats"), dict) else {},
+            "profile_url": str(item.get("profile_url") or "https://www.maxpreps.com").strip(),
+            "reason": str(item.get("reason") or f"{name} ({position}) on MaxPreps.").strip(),
         })
 
-    results.sort(key=lambda x: x["diff"])
-    return results[:5]
+    results.sort(key=lambda r: abs(r["diff"]))
+    return results[:limit]
+
+
+def fetch_full_maxpreps_stats(athlete_name: str, school_or_team: str = "") -> dict:
+    """
+    Auto-fills a player's verified MaxPreps season stats and combine metrics.
+    """
+    prompt = f"""Search site:maxpreps.com for "{athlete_name}" ({school_or_team}) high school football stats.
+Return ONLY a valid JSON object (no markdown):
+{{
+  "school": "High School Name",
+  "position": "Primary Position",
+  "stats": {{
+    "Passing Yards": 0,
+    "Rushing Yards": 0,
+    "Receiving Yards": 0,
+    "Total TDs": 0,
+    "Total Tackles": 0,
+    "Sacks": 0,
+    "Interceptions": 0
+  }}
+}}"""
+    parsed = _call_gemini_grounded_json(prompt, temperature=0.1)
+    if not isinstance(parsed, dict):
+        return {"found": False, "school": "", "position": "", "stats": {}}
+    stats = parsed.get("stats") if isinstance(parsed.get("stats"), dict) else {}
+    return {
+        "found": bool(stats),
+        "school": str(parsed.get("school") or "").strip(),
+        "position": str(parsed.get("position") or "").strip(),
+        "stats": stats,
+    }
