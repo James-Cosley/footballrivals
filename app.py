@@ -162,15 +162,59 @@ except ImportError:
     HAS_PIL = False
 
 
+def _build_pwa_icon_b64(size: int = 192) -> str:
+    if not HAS_PIL:
+        return ""
+    img = Image.new("RGB", (size, size), color=(15, 23, 42))
+    draw = ImageDraw.Draw(img)
+    pad = int(size * 0.08)
+    draw.rounded_rectangle([pad, pad, size - pad, size - pad], radius=int(size * 0.22), fill=(217, 119, 6))
+    try:
+        fnt = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", int(size * 0.42))
+    except Exception:
+        fnt = ImageFont.load_default()
+    draw.text((int(size * 0.19), int(size * 0.27)), "FR", fill=(255, 255, 255), font=fnt)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+
+def _patch_streamlit_index_html():
+    try:
+        idx = pathlib.Path(st.__file__).parent / "static" / "index.html"
+        html = idx.read_text(encoding="utf-8")
+        if "<title>Streamlit</title>" in html:
+            html = html.replace(
+                "<title>Streamlit</title>",
+                "<title>Football Rivals | Match Your MaxPreps Stats &amp; Race Weekly Grind</title>",
+            )
+            icon_b64 = _build_pwa_icon_b64(192)
+            icon_tag = f'<link rel="apple-touch-icon" href="data:image/png;base64,{icon_b64}" />\n' if icon_b64 else ""
+            seo_head = (
+                '<meta name="description" content="Football Rivals: Match with football players near your MaxPreps stats, log lifts, sprints, and film, and race weekly training grind." />\n'
+                '<meta name="apple-mobile-web-app-capable" content="yes" />\n'
+                '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />\n'
+                '<meta name="apple-mobile-web-app-title" content="Football Rivals" />\n'
+                '<meta name="theme-color" content="#0f172a" />\n'
+                f"{icon_tag}"
+                f'<link rel="canonical" href="{SITE_URL}/" />\n'
+                "</head>"
+            )
+            html = html.replace("</head>", seo_head)
+        idx.write_text(html, encoding="utf-8")
+    except Exception:
+        pass
+
+
 _patch_streamlit_index_html()
 
 st.set_page_config(
-    page_title="football Rivals",
+    page_title="Football Rivals",
     page_icon="🏈",
     layout="wide",
     initial_sidebar_state="collapsed",
     menu_items={
-        "About": "football Rivals — Match your MaxPreps stats, log lifts & turf reps, and race weekly grind."
+        "About": "Football Rivals — Match your MaxPreps stats, log lifts & turf reps, and race weekly grind."
     },
 )
 
@@ -265,8 +309,8 @@ COLLEGE_COMBINE_STANDARDS = {
 def inject_seo_and_pwa():
     icon_192 = _build_pwa_icon_b64(192)
     manifest_obj = {
-        "name": "football Rivals",
-        "short_name": "GridRivals",
+        "name": "Football Rivals",
+        "short_name": "FootballRivals",
         "start_url": "/",
         "display": "standalone",
         "background_color": "#0f172a",
@@ -370,7 +414,6 @@ def render_40_yard_dash_simulator(
         const finishX = W - 70;
         const span = finishX - startX;
 
-        // 10-yard lines
         ctx.strokeStyle = 'rgba(248,250,252,0.45)';
         ctx.lineWidth = 2;
         for (let y = 0; y <= 40; y += 10) {{
@@ -384,7 +427,6 @@ def render_40_yard_dash_simulator(
           ctx.fillText(y + ' YD', lx - 14, 24);
         }}
 
-        // Finish line
         ctx.strokeStyle = '#fbbf24';
         ctx.lineWidth = 4;
         ctx.beginPath();
@@ -760,7 +802,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("football Rivals")
+st.title("Football Rivals")
 st.caption("Match your MaxPreps stats. Race weekly weight-room & turf grind.")
 
 # ---------------------------------------------------------
@@ -891,7 +933,7 @@ if not st.session_state["user"]:
         render_football_calculators()
     st.stop()
 # =========================================================
-# LOGGED-IN APPLICATION (football RIVALS)
+# LOGGED-IN APPLICATION (GRIDIRON RIVALS)
 # =========================================================
 user = st.session_state["user"]
 conn = get_db(sync_first=True)
